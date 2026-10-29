@@ -124,8 +124,8 @@ async function tryVerifyDKIM(
     const allKeys = [...new Set([...dnsKeys, ...archiveKeys])];
 
     if (allKeys.length === 0) {
-      throw new CustomError('No DNS records found from any source', 'ENODATA');
-    }
+      return [];
+    }    
 
     return allKeys;
   };
@@ -146,13 +146,20 @@ async function tryVerifyDKIM(
     domainToVerifyDKIM = dkimVerifier.headerFrom[0].split('@')[1];
   }
 
-  const dkimResult = dkimVerifier.results.find((d: any) => d.signingDomain === domainToVerifyDKIM);
-
-  if (!dkimResult) {
-    throw new Error(`DKIM signature not found for domain ${domainToVerifyDKIM}`);
+  const candidateResults = dkimVerifier.results.filter(
+    (d: any) => d.signingDomain === domainToVerifyDKIM
+  );
+  
+  if (candidateResults.length === 0) {
+    throw new Error(
+      `DKIM signature not found for domain ${domainToVerifyDKIM}`
+    );
   }
+  
+  // Prefer the first signature that actually verifies. If none do, return the
+  // first candidate so the caller reports the usual failure reason.
+  const selected = candidateResults.find((c: any) => c.status?.result === 'pass') ?? candidateResults[0];
 
-  dkimResult.headers = dkimVerifier.headers;
-
-  return dkimResult;
+  selected.headers = dkimVerifier.headers;
+  return selected;
 }
