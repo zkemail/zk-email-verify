@@ -2,6 +2,7 @@ pragma circom 2.1.6;
 
 include "circomlib/circuits/comparators.circom";
 include "circomlib/circuits/bitify.circom";
+include "./constants.circom";
 include "./functions.circom";
 
 
@@ -251,4 +252,97 @@ template CountSubstringOccurrences(maxLen, maxSubstringLen) {
     }
 
     count <== summer.sum;
+}
+
+/// @title CountSubstringOccurrencesPacked
+/// @notice Optimized variant of CountSubstringOccurrences
+/// @notice Packs the pattern and each sliding window into field elements
+///         (MAX_BYTES_IN_FIELD bytes per element, base-256) so the
+///         per-position check costs ~nBlocks IsZero + nBlocks ANDs instead
+///         of ~4 constraints per byte. Reduces constraints by ~93% for
+///         maxSubstringLen=128.
+/// @dev SEMANTIC DELTA vs CountSubstringOccurrences: requires every
+///      pattern byte to be non-zero. The original treats substring[j] == 0
+///      as a wildcard; here such patterns are unsatisfiable instead.
+///      Inputs are enforced to be bytes via Num2Bits(8), matching the
+///      documented contract of the original template.
+/// @param maxLen The maximum length of the input array
+/// @param maxSubstringLen The maximum length of the substring
+/// @input in The input array to search in; elements must be bytes
+/// @input substring The substring to search for; elements must be non-zero bytes
+/// @output count The number of occurrences of the substring in the input
+template CountSubstringOccurrencesPacked(maxLen, maxSubstringLen) {
+    assert(maxLen >= maxSubstringLen);
+
+    var chunk = MAX_BYTES_IN_FIELD();
+    var nBlocks = (maxSubstringLen + chunk - 1) \ chunk;
+
+    signal input in[maxLen];
+    signal input substring[maxSubstringLen];
+    signal output count;
+
+    // Enforce the byte domain so packing is injective
+    component inBits[maxLen];
+    for (var i = 0; i < maxLen; i++) {
+        inBits[i] = Num2Bits(8);
+        inBits[i].in <== in[i];
+    }
+
+    component subBits[maxSubstringLen];
+    component nzCheck[maxSubstringLen];
+    for (var j = 0; j < maxSubstringLen; j++) {
+        subBits[j] = Num2Bits(8);
+        subBits[j].in <== substring[j];
+
+        // Reject zero pattern bytes (wildcard semantics of the original)
+        nzCheck[j] = IsZero();
+        nzCheck[j].in <== substring[j];
+        nzCheck[j].out === 0;
+    }
+
+    // Pack the pattern once: block b covers bytes [chunk*b, chunk*b+chunk)
+    signal packedSub[nBlocks];
+    for (var b = 0; b < nBlocks; b++) {
+        var acc = 0;
+        var jmax = maxSubstringLen - chunk * b;
+        if (jmax > chunk) jmax = chunk;
+        for (var j = 0; j < jmax; j++) {
+            acc += substring[chunk * b + j] * (1 << (8 * j));
+        }
+        packedSub[b] <== acc;
+    }
+
+    // Check each starting position against the packed pattern
+    signal wBlock[maxLen][nBlocks];
+    signal andAcc[maxLen][nBlocks + 1];
+    signal matches[maxLen];
+    component isz[maxLen][nBlocks];
+
+    for (var i = 0; i < maxLen; i++) {
+        andAcc[i][0] <== 1;
+        for (var b = 0; b < nBlocks; b++) {
+            // Bytes beyond maxLen contribute 0 (same zero-padding as original)
+            var wacc = 0;
+            var jmax = maxSubstringLen - chunk * b;
+            if (jmax > chunk) jmax = chunk;
+            for (var j = 0; j < jmax; j++) {
+                var idx = i + chunk * b + j;
+                if (idx < maxLen) {
+                    wacc += in[idx] * (1 << (8 * j));
+                }
+            }
+            wBlock[i][b] <== wacc;
+
+            isz[i][b] = IsZero();
+            isz[i][b].in <== wBlock[i][b] - packedSub[b];
+            andAcc[i][b + 1] <== andAcc[i][b] * isz[i][b].out;
+        }
+        matches[i] <== andAcc[i][nBlocks];
+    }
+
+    var total = 0;
+    for (var i = 0; i < maxLen; i++) {
+        total += matches[i];
+    }
+    count <== total;
 }
